@@ -99,7 +99,7 @@ mrb_check_next(mrb_state *mrb)
   if (filename == NULL || (bp_filename == filename && bp_line == line)) {
     return 0;
   }
-  //if ((intptr_t)(bp_ci) < (intptr_t)(mrb->c->ci)) {
+  // if ((intptr_t)(bp_ci) < (intptr_t)(mrb->c->ci)) {
   if (mrb_debug_get_callinfosize(mrb) > bp_ciidx) {
     return 0;
   }
@@ -155,6 +155,7 @@ static void mrb_debug_code_fetch(mrb_state *mrb, const mrb_irep *irep,
   if (line == -1) {
     return;
   }
+//  fprintf(stderr, "%s:%d\n", filename, line);
   if (prev_filename == filename && prev_line == line) {
     return;
   }

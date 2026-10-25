@@ -42,6 +42,141 @@ local_size(const struct mrb_irep *irep){
     return irep->nlocals;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define MRB_DEBUG_USED __attribute__((used))
+#else
+#define MRB_DEBUG_USED
+#endif
+
+/* Local variable scopes visible from the running code, from the innermost one outward:
+   the running proc, then the procs it was defined in (blocks) up to the enclosing method. */
+typedef struct {
+  const mrb_callinfo *ci;
+  const struct RProc *proc;
+  struct REnv *env;
+  mrb_bool started;
+  const struct mrb_irep *irep;
+  mrb_value *stack;
+  int nlocals;
+  int bidx;         /* register of the block argument of the frame, see debug_irep_bidx() */
+  mrb_bool shifted; /* irep->lv lost the empty block slot, see debug_lv_shifted() */
+} debug_scope;
+
+/* The register of the block argument of a frame running irep: [self, args..., keywords, block].
+   Taken from the aspec of the leading OP_ENTER like vm_op_enter() does, because ci->n is the
+   number of arguments of the call until OP_ENTER has run. Without OP_ENTER there are no arguments. */
+static int
+debug_irep_bidx(const struct mrb_irep *irep)
+{
+  uint32_t a;
+  int len, kd;
+
+  if (irep->ilen < 4 || irep->iseq[0] != OP_ENTER) {
+    return 1;
+  }
+  a = ((uint32_t)irep->iseq[1] << 16) | ((uint32_t)irep->iseq[2] << 8) | (uint32_t)irep->iseq[3];
+  len = MRB_ASPEC_REQ(a) + MRB_ASPEC_OPT(a) + MRB_ASPEC_REST(a) + MRB_ASPEC_POST(a);
+  kd = (MRB_ASPEC_KEY(a) > 0 || MRB_ASPEC_KDICT(a)) ? 1 : 0;
+  return len + kd + 1;
+}
+
+/* TEMPORARY WORKAROUND for mruby 4.1.0-rc2 (still present in master): the C struct dump of
+   mruby-compiler (mrbc -S, used for the gem_init.c of every gem) drops the empty-named
+   placeholder that the code generator puts in irep->lv for the block slot, so lv[i] no longer
+   is the variable of register i + 1 after that slot. The binary dump and a runtime compile keep
+   it. A shifted lv is told apart by a name at the block slot's position together with the
+   zero padding at its end. Only the block slot is restored, other placeholders (destructuring
+   block parameters) are not. Remove when mruby is fixed. */
+static mrb_bool
+debug_lv_shifted(const debug_scope *scope)
+{
+  const struct mrb_irep *irep = scope->irep;
+  int bidx = scope->bidx;
+
+  if (bidx < 1 || irep->nlocals < 3 || bidx > irep->nlocals - 2) {
+    return FALSE;
+  }
+  return irep->lv[bidx - 1] != 0 && irep->lv[irep->nlocals - 2] == 0;
+}
+
+/* The register of the i-th entry of irep->lv */
+static int
+debug_scope_reg(const debug_scope *scope, int i)
+{
+  if (scope->shifted && i + 1 >= scope->bidx) {
+    return i + 2;
+  }
+  return i + 1;
+}
+
+static void
+debug_scope_init(debug_scope *scope, const mrb_callinfo *ci)
+{
+  scope->ci = ci;
+  scope->proc = ci->proc;
+  scope->env = NULL;
+  scope->started = FALSE;
+  scope->irep = NULL;
+  scope->stack = NULL;
+  scope->nlocals = 0;
+}
+
+/* Moves to the next scope that has local variables. Returns FALSE at the end of the chain. */
+static mrb_bool
+debug_scope_next(mrb_state *mrb, debug_scope *scope)
+{
+  for (;;) {
+    if (scope->started) {
+      /* A proc without env captures nothing from outside: the body of a def, or a block
+         that references no outer variable. MRB_PROC_SCOPE_P is not used here because
+         define_method also marks the block it receives as SCOPE, although that block is
+         still a closure whose env and upper must be followed. */
+      if (scope->proc == NULL || MRB_PROC_ENV(scope->proc) == NULL || scope->proc->upper == NULL) {
+        return FALSE;
+      }
+      scope->env = MRB_PROC_ENV(scope->proc);
+      scope->proc = scope->proc->upper;
+    }
+    if (scope->proc == NULL || MRB_PROC_CFUNC_P(scope->proc)) {
+      return FALSE;
+    }
+    scope->irep = scope->proc->body.irep;
+    if (!scope->started) {
+      scope->stack = scope->ci->stack;
+      scope->nlocals = local_size(scope->irep);
+    } else {
+      /* the values of an outer scope live in the env captured by the inner proc */
+      if (scope->env == NULL) {
+        return FALSE;
+      }
+      scope->stack = scope->env->stack;
+      scope->nlocals = (int)MRB_ENV_LEN(scope->env);
+      if (scope->nlocals > local_size(scope->irep)) {
+        scope->nlocals = local_size(scope->irep);
+      }
+    }
+    scope->bidx = debug_irep_bidx(scope->irep);
+    scope->started = TRUE;
+    if (scope->irep->lv != NULL) {
+      scope->shifted = debug_lv_shifted(scope);
+      return TRUE;
+    }
+  }
+}
+
+static mrb_bool
+debug_sym_seen(mrb_state *mrb, mrb_value seen, mrb_sym sym)
+{
+  mrb_int i;
+
+  for (i = 0; i < RARRAY_LEN(seen); i++) {
+    if (mrb_symbol(mrb_ary_ref(mrb, seen, i)) == sym) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
 volatile int
 md_strcmp(const char *s1, const char *s2)
 {
@@ -164,81 +299,108 @@ static void mrb_debug_code_fetch(mrb_state *mrb, const mrb_irep *irep,
   prev_line = line;
 }
 
+/* The variables visible from the frame ci. The frame is the running one for the debugger,
+   and the caller of the C function for Debug.local_variables. */
 static const char *
-mrb_debug_get_local_variables(struct mrb_state* mrb) {
+debug_get_local_variables_ci(struct mrb_state* mrb, const mrb_callinfo *ci) {
   mrb_value locals;
   const char *symname;
   char *locals_cstr;
 
+  mrb_value seen;
+  debug_scope scope;
   int i = 0;
-  const struct mrb_irep *irep;
   int local_len = 0;
-    
+
   if(mrb == NULL){
     return "[]";
   }
-  irep = mrb->c->ci->proc->body.irep;
-  local_len = local_size(irep);
-
   mrb->code_fetch_hook = NULL;
 
   locals = mrb_ary_new(mrb);
-  for (i = 0; i + 1 < local_len; i++) {
-    if (irep->lv[i] == 0){
-      continue;
+  seen = mrb_ary_new(mrb);
+  debug_scope_init(&scope, ci);
+  while (debug_scope_next(mrb, &scope)) {
+    local_len = scope.nlocals;
+    for (i = 0; i + 1 < local_len; i++) {
+      mrb_sym sym = scope.irep->lv[i];
+      if (!sym) {
+        continue;
+      }
+      symname = mrb_sym2name(mrb, sym);
+      /* 4.0.0 keeps the placeholder of the block slot as an empty name */
+      if (symname[0] == '\0' || strcmp(symname, "*") == 0 || strcmp(symname, "&") == 0 ) {
+        continue;
+      }
+      /* a variable of the inner scope hides the one of the same name outside */
+      if (debug_sym_seen(mrb, seen, sym)) {
+        continue;
+      }
+      mrb_ary_push(mrb, seen, mrb_symbol_value(sym));
+      mrb_ary_push(mrb, locals, mrb_sym_str(mrb, sym));
     }
-    mrb_sym sym = irep->lv[i];if (!sym){ continue;}
-    symname = mrb_sym2name(mrb, sym);
-    if (strcmp(symname, "*") == 0 || strcmp(symname, "&") == 0 ) {
-      continue;
-    }
-    mrb_ary_push(mrb, locals, mrb_sym_str(mrb, sym));
   }
   locals_cstr = mrb_str_to_cstr(mrb, mrb_funcall(mrb, locals, "inspect", 0));
   mrb->code_fetch_hook = mrb_debug_code_fetch;
   return locals_cstr;
 }
 
+/* Not called from C: the DAP proxy calls it by name from lldb for the running frame, so it has to be
+   emitted although it is static. */
+MRB_DEBUG_USED static const char *
+mrb_debug_get_local_variables(struct mrb_state* mrb) {
+  return debug_get_local_variables_ci(mrb, mrb->c->ci);
+}
+
 static const char *
-mrb_debug_get_local_variable(struct mrb_state* mrb, const char* symname) {
+debug_get_local_variable_ci(struct mrb_state* mrb, const mrb_callinfo *ci, const char* symname) {
   mrb_value var;
   mrb_sym sym2 = mrb_intern_cstr(mrb, symname);
 
   char *locals_cstr;
 
+  debug_scope scope;
+  mrb_bool found = FALSE;
   int i = 0;
-  const struct mrb_irep *irep;
   int local_len = 0;
 
   if(mrb == NULL){
     return "{}";
   }
-  irep = mrb->c->ci->proc->body.irep;
-  local_len = local_size(irep);
 
   mrb->code_fetch_hook = NULL;
 
   var = mrb_hash_new(mrb);
-  for (i = 0; i + 1 < local_len; i++) {
-    if (irep->lv[i] == 0){
-      continue;
-    }
-    uint16_t reg = i + 1;
-    mrb_sym sym = irep->lv[i];if (!sym){ continue;}
-    if (sym == sym2) {
-      mrb_value v2 = mrb->c->ci->stack[reg];
-      const char *v2_classname = mrb_obj_classname(mrb, v2);
-      mrb_hash_set(mrb, var, mrb_str_new_cstr(mrb, "name"), mrb_sym_str(mrb, sym));
-      mrb_value v2_value = mrb_funcall(mrb, v2, "inspect", 0);
+  debug_scope_init(&scope, ci);
+  while (!found && debug_scope_next(mrb, &scope)) {
+    local_len = scope.nlocals;
+    for (i = 0; i + 1 < local_len; i++) {
+      uint16_t reg = debug_scope_reg(&scope, i);
+      mrb_sym sym = scope.irep->lv[i];
+      if (!sym) {
+        continue;
+      }
+      if (sym == sym2) {
+        mrb_value v2 = scope.stack[reg];
+        const char *v2_classname = mrb_obj_classname(mrb, v2);
+        mrb_hash_set(mrb, var, mrb_str_new_cstr(mrb, "name"), mrb_sym_str(mrb, sym));
+        mrb_value v2_value = mrb_funcall(mrb, v2, "inspect", 0);
 
-      mrb_hash_set(mrb, var, mrb_str_new_cstr(mrb, "value"), v2_value);
-      mrb_hash_set(mrb, var, mrb_str_new_cstr(mrb, "type"), mrb_str_new_cstr(mrb, v2_classname));
-      break;
+        mrb_hash_set(mrb, var, mrb_str_new_cstr(mrb, "value"), v2_value);
+        mrb_hash_set(mrb, var, mrb_str_new_cstr(mrb, "type"), mrb_str_new_cstr(mrb, v2_classname));
+        found = TRUE;
+        break;
+      }
     }
   }
   locals_cstr = mrb_str_to_cstr(mrb, mrb_funcall(mrb, var, "inspect", 0));
   mrb->code_fetch_hook = mrb_debug_code_fetch;
   return locals_cstr;
+}
+
+MRB_DEBUG_USED static const char *
+mrb_debug_get_local_variable(struct mrb_state* mrb, const char* symname) {
+  return debug_get_local_variable_ci(mrb, mrb->c->ci, symname);
 }
 
 static const char *
@@ -420,7 +582,8 @@ mrb_debug_get_instance_variable(struct mrb_state* mrb, const char *symname) {
 static mrb_value
 mrb_debug_get_local_variables_m(struct mrb_state* mrb, mrb_value self)
 {
-  const char *str = mrb_debug_get_local_variables(mrb);
+  /* mrb->c->ci is this C function, the variables are the ones of its caller */
+  const char *str = debug_get_local_variables_ci(mrb, mrb->c->ci - 1);
   return mrb_str_new_cstr(mrb, str);
 }
 
@@ -470,7 +633,7 @@ mrb_debug_get_local_variable_m(struct mrb_state* mrb, mrb_value self)
   const char *value;
   mrb_get_args(mrb, "n", &sym);
   symname = mrb_sym2name(mrb, sym);
-  value = mrb_debug_get_local_variable(mrb, symname);
+  value = debug_get_local_variable_ci(mrb, mrb->c->ci - 1, symname);
   return mrb_str_new_cstr(mrb, value);
 }
 

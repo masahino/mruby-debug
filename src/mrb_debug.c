@@ -6,6 +6,8 @@
 ** See Copyright Notice in LICENSE
 */
 
+#include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include "mruby.h"
 #include "mruby/array.h"
@@ -280,25 +282,214 @@ void mrb_debug_breakpoint_function(struct mrb_state *mrb) {
   return;
 }
 
+/*
+ * Step from a Ruby line into the C function it calls.
+ *
+ * The DAP proxy arms this when the user steps into a line. While armed, the hook looks at each
+ * instruction of the same line; when it is a method call that resolves to a C function, the target
+ * is recorded and mrb_debug_cfunc_function() is called. The proxy breaks there, reads the target
+ * through mrb_debug_get_cfunc_target() and runs on to the C function itself. A new line disarms:
+ * the proxy has already stopped there at mrb_debug_breakpoint_function().
+ */
+static mrb_bool cfunc_step_armed = FALSE;
+static void *cfunc_target_addr = NULL;
+static char cfunc_target_label[BUF_SIZE] = "";
+
+/* dummy function for functionBreakpoint: the next instruction calls a C function */
+void mrb_debug_cfunc_function(struct mrb_state *mrb) {
+  MRB_DEBUG_NOP;
+  MRB_DEBUG_NOP; // n
+  MRB_DEBUG_NOP; // s
+  return;
+}
+
+static mrb_value
+mrb_debug_arm_cfunc_step_m(mrb_state *mrb, mrb_value self) {
+  cfunc_step_armed = TRUE;
+  cfunc_target_addr = NULL;
+  cfunc_target_label[0] = '\0';
+  return mrb_nil_value();
+}
+
+/* [label, "0xADDRESS"] of the C function found since the last arm, or nil */
+static mrb_value
+mrb_debug_cfunc_target_m(mrb_state *mrb, mrb_value self) {
+  mrb_value ary;
+  char addr[32];
+
+  if (cfunc_target_addr == NULL) {
+    return mrb_nil_value();
+  }
+  snprintf(addr, sizeof(addr), "0x%llx", (unsigned long long)(uintptr_t)cfunc_target_addr);
+  ary = mrb_ary_new_capa(mrb, 2);
+  mrb_ary_push(mrb, ary, mrb_str_new_cstr(mrb, cfunc_target_label));
+  mrb_ary_push(mrb, ary, mrb_str_new_cstr(mrb, addr));
+  return ary;
+}
+
+/* Not called from C: the DAP proxy calls these by name from lldb. */
+MRB_DEBUG_USED static void
+mrb_debug_arm_cfunc_step(struct mrb_state *mrb) {
+  mrb_debug_arm_cfunc_step_m(mrb, mrb_nil_value());
+}
+
+/* a Ruby array literal, like the other helpers the proxy reads: ["Class#method","0xADDRESS"] or [] */
+MRB_DEBUG_USED static const char *
+mrb_debug_get_cfunc_target(struct mrb_state *mrb) {
+  static char buf[BUF_SIZE + 64];
+  char *p;
+
+  if (cfunc_target_addr == NULL) {
+    return "[]";
+  }
+  snprintf(buf, sizeof(buf), "[\"%s\",\"0x%llx\"]", cfunc_target_label,
+           (unsigned long long)(uintptr_t)cfunc_target_addr);
+  for (p = buf; *p; p++) {
+    if (*p == '\\') {
+      *p = '?';
+    }
+  }
+  return buf;
+}
+
+/* The operands of a method call instruction, EXT1-3 widened. Returns FALSE for any other instruction.
+   mrb_decode_insn() is not used: on mruby 4.1 it lives in the compiler gem, which may be absent. */
+static mrb_bool
+debug_decode_send(const mrb_code *pc, uint32_t *a, uint32_t *b, uint32_t *c, mrb_bool *self_send) {
+  mrb_bool wide_a = FALSE, wide_b = FALSE, has_c = FALSE;
+  uint8_t op = *pc++;
+
+  if (op == OP_EXT1) { wide_a = TRUE; op = *pc++; }
+  else if (op == OP_EXT2) { wide_b = TRUE; op = *pc++; }
+  else if (op == OP_EXT3) { wide_a = wide_b = TRUE; op = *pc++; }
+
+  /* SSEND*: the receiver is self (R[0]); R[a] only takes the result. SEND*: the receiver is R[a]. */
+  *self_send = FALSE;
+  switch (op) {
+  case OP_SEND: case OP_SENDB:
+    has_c = TRUE;
+    break;
+  case OP_SSEND: case OP_SSENDB:
+    has_c = TRUE;
+    *self_send = TRUE;
+    break;
+#if MRUBY_RELEASE_MAJOR >= 4
+  case OP_SEND0:
+    break;
+  case OP_SSEND0:
+    *self_send = TRUE;
+    break;
+#endif
+  default:
+    return FALSE;
+  }
+  if (wide_a) { *a = PEEK_S(pc); pc += 2; } else { *a = PEEK_B(pc); pc += 1; }
+  if (wide_b) { *b = PEEK_S(pc); pc += 2; } else { *b = PEEK_B(pc); pc += 1; }
+  *c = has_c ? PEEK_B(pc) : 0;
+  return TRUE;
+}
+
+/* the C function that method `mid` of `recv` is, or NULL */
+static void *
+debug_cfunc_of(mrb_state *mrb, mrb_value recv, mrb_sym mid, struct RClass **owner) {
+  struct RClass *cls = mrb_class(mrb, recv);
+  mrb_method_t m = mrb_method_search_vm(mrb, &cls, mid);
+
+  if (MRB_METHOD_UNDEF_P(m) || !MRB_METHOD_CFUNC_P(m)) {
+    return NULL;
+  }
+  *owner = cls;
+  return (void*)MRB_METHOD_CFUNC(m);
+}
+
+static void
+debug_check_cfunc_step(mrb_state *mrb, const mrb_irep *irep, const mrb_code *pc, mrb_value *regs) {
+  uint32_t a, b, c;
+  mrb_sym mid;
+  mrb_value recv;
+  struct RClass *owner = NULL;
+  void *func;
+  const char *mname, *cname;
+
+  mrb_bool self_send;
+
+  if (!debug_decode_send(pc, &a, &b, &c, &self_send)) {
+    return;
+  }
+  if (b >= irep->slen) {
+    return;
+  }
+  mid = irep->syms[b];
+  recv = self_send ? regs[0] : regs[a];
+  func = debug_cfunc_of(mrb, recv, mid, &owner);
+  if (func == NULL) {
+    return;
+  }
+  if (func == (void*)mrb_debug_arm_cfunc_step_m || func == (void*)mrb_debug_cfunc_target_m) {
+    return;
+  }
+  mname = mrb_sym_name(mrb, mid);
+  /* send(:name, ...) is itself a C function; the call that matters is the one it makes */
+  if (mname != NULL && (c & 0x0f) > 0 &&
+      (strcmp(mname, "send") == 0 || strcmp(mname, "__send__") == 0 || strcmp(mname, "public_send") == 0)) {
+    mrb_value name = regs[a + 1];
+    mrb_sym inner = 0;
+    /* a call with a splat (send(h, *args)) passes all arguments as one array in R[a+1] */
+    if ((c & 0x0f) == 15) {
+      if (!mrb_array_p(name) || RARRAY_LEN(name) == 0) {
+        name = mrb_nil_value();
+      }
+      else {
+        name = RARRAY_PTR(name)[0];
+      }
+    }
+    if (mrb_symbol_p(name)) {
+      inner = mrb_symbol(name);
+    }
+    else if (mrb_string_p(name)) {
+      inner = mrb_intern_str(mrb, name);
+    }
+    if (inner != 0) {
+      struct RClass *inner_owner = NULL;
+      void *inner_func = debug_cfunc_of(mrb, recv, inner, &inner_owner);
+      if (inner_func == NULL) {
+        return; /* a Ruby method: the next line of it is where the proxy stops */
+      }
+      func = inner_func;
+      owner = inner_owner;
+      mname = mrb_sym_name(mrb, inner);
+    }
+  }
+  cname = mrb_class_name(mrb, owner);
+  snprintf(cfunc_target_label, sizeof(cfunc_target_label), "%s#%s",
+           cname ? cname : "?", mname ? mname : "?");
+  cfunc_target_addr = func;
+  cfunc_step_armed = FALSE;
+  mrb_debug_cfunc_function(mrb);
+}
+
 static void mrb_debug_code_fetch(mrb_state *mrb, const mrb_irep *irep,
                                  const mrb_code *pc, mrb_value *regs) {
   filename = mrb_debug_get_filename(mrb, irep, pc - irep->iseq);
   if (filename == NULL) {
+    if (cfunc_step_armed) debug_check_cfunc_step(mrb, irep, pc, regs);
     return;
   }
   line = mrb_debug_get_line(mrb, irep, pc - irep->iseq);
   if (line == -1) {
+    if (cfunc_step_armed) debug_check_cfunc_step(mrb, irep, pc, regs);
     return;
   }
 //  fprintf(stderr, "%s:%d\n", filename, line);
   if (prev_filename == filename && prev_line == line) {
+    if (cfunc_step_armed) debug_check_cfunc_step(mrb, irep, pc, regs);
     return;
   }
+  cfunc_step_armed = FALSE; /* a new line: the proxy stops here, not in a C function */
   mrb_debug_breakpoint_function(mrb);
   prev_filename = filename;
   prev_line = line;
 }
-
 /* The variables visible from the frame ci. The frame is the running one for the debugger,
    and the caller of the C function for Debug.local_variables. */
 static const char *
@@ -650,6 +841,8 @@ void mrb_mruby_debug_gem_init(mrb_state *mrb)
   mrb_define_class_method(mrb, debug, "global_variable", mrb_debug_get_global_variable_m, MRB_ARGS_REQ(1));
   mrb_define_class_method(mrb, debug, "instance_variables", mrb_debug_get_instance_variables_m, MRB_ARGS_NONE());
   mrb_define_class_method(mrb, debug, "instance_variable", mrb_debug_get_instance_variable_m, MRB_ARGS_REQ(1));
+  mrb_define_class_method(mrb, debug, "arm_cfunc_step", mrb_debug_arm_cfunc_step_m, MRB_ARGS_NONE());
+  mrb_define_class_method(mrb, debug, "cfunc_target", mrb_debug_cfunc_target_m, MRB_ARGS_NONE());
 
 }
 

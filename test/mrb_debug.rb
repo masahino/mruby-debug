@@ -191,3 +191,80 @@ assert('Debug.local_variable in a block without parameters') do
   assert_true dbg_var?(r[0], 'y', '7', 'Integer')
   assert_equal '{}', r[1]
 end
+
+##
+## Debug.arm_cfunc_step / Debug.cfunc_target: step from a Ruby line into the C function it calls.
+## The proxy arms it and the hook records the first method call of the line that is a C function.
+## Arming and the call are on one line (`;`) because the next line disarms.
+##
+
+def dbg_ruby_target
+  1
+end
+
+assert('Debug.cfunc_target is the C function the line calls') do
+  Debug.arm_cfunc_step; "abc".length
+  t = Debug.cfunc_target
+  assert_equal 'String#length', t[0]
+  assert_equal '0x', t[1][0, 2]
+  assert_true t[1].size > 2
+end
+
+assert('Debug.cfunc_target follows send to the method it calls') do
+  Debug.arm_cfunc_step; "abc".__send__(:length)
+  assert_equal 'String#length', Debug.cfunc_target[0]
+end
+
+assert('Debug.cfunc_target follows send with a splat argument') do
+  args = [:length]
+  Debug.arm_cfunc_step; "abc".__send__(*args)
+  assert_equal 'String#length', Debug.cfunc_target[0]
+end
+
+assert('Debug.cfunc_target stays nil when send with a splat calls a Ruby method') do
+  args = [:dbg_ruby_target]
+  Debug.arm_cfunc_step; __send__(*args)
+  assert_nil Debug.cfunc_target
+end
+
+assert('Debug.cfunc_target stays nil when the line calls a Ruby method') do
+  Debug.arm_cfunc_step; dbg_ruby_target
+  assert_nil Debug.cfunc_target
+end
+
+assert('Debug.cfunc_target is the first C function only') do
+  Debug.arm_cfunc_step; "abc".length; [1].first
+  assert_equal 'String#length', Debug.cfunc_target[0]
+end
+
+assert('Debug.cfunc_target does not record the calls of Debug itself') do
+  Debug.arm_cfunc_step; Debug.cfunc_target
+  assert_nil Debug.cfunc_target
+end
+
+# a call without a receiver (SSEND): the receiver is self, not the register that takes the result
+class DbgSelfSend < String
+  def go
+    Debug.arm_cfunc_step; length
+  end
+
+  def go_send
+    Debug.arm_cfunc_step; __send__(:length)
+  end
+
+  def go_splat(*args)
+    Debug.arm_cfunc_step; __send__(:length, *args)
+  end
+end
+
+assert('Debug.cfunc_target uses self as the receiver of a call without receiver') do
+  DbgSelfSend.new('abc').go
+  assert_equal 'String#length', Debug.cfunc_target[0]
+end
+
+assert('Debug.cfunc_target uses self for __send__ without receiver') do
+  DbgSelfSend.new('abc').go_send
+  assert_equal 'String#length', Debug.cfunc_target[0]
+  DbgSelfSend.new('abc').go_splat
+  assert_equal 'String#length', Debug.cfunc_target[0]
+end

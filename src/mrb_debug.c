@@ -594,6 +594,158 @@ mrb_debug_get_local_variable(struct mrb_state* mrb, const char* symname) {
   return debug_get_local_variable_ci(mrb, mrb->c->ci, symname);
 }
 
+/* The call stack of the Ruby code, walked the way mruby's own backtrace does it (src/backtrace.c),
+   from the innermost frame outward. A Ruby frame is where its saved pc points; a method written in C
+   has a name and no location. Only the running context (not the fiber that resumed it) is walked. */
+typedef struct {
+  const mrb_callinfo *ci;
+  const char *file; /* NULL: no source */
+  int32_t line;
+} debug_frame;
+
+/* Counts the frames from top down and gives the n-th one (0 is top). The position of top is
+   top_file/top_line when top_file is given (the line being run), else it comes from its saved pc. */
+static mrb_int
+debug_walk_frames(mrb_state *mrb, const mrb_callinfo *top, const char *top_file, int32_t top_line,
+                  mrb_int n, debug_frame *found)
+{
+  mrb_int count = 0;
+  ptrdiff_t i;
+
+  for (i = top - mrb->c->cibase; i >= 0; i--) {
+    const mrb_callinfo *ci = &mrb->c->cibase[i];
+    debug_frame frame = { ci, NULL, -1 };
+
+    if (ci->proc != NULL && !MRB_PROC_CFUNC_P(ci->proc)) {
+      const mrb_irep *irep = ci->proc->body.irep;
+
+      if (irep == NULL) continue;
+      if (ci == top && top_file != NULL) {
+        frame.file = top_file;
+        frame.line = top_line;
+      }
+      else if (ci->pc != NULL && ci->pc > irep->iseq) {
+        ptrdiff_t idx = ci->pc - irep->iseq - 1;
+        frame.file = mrb_debug_get_filename(mrb, irep, idx);
+        frame.line = mrb_debug_get_line(mrb, irep, idx);
+      }
+      else {
+        continue;
+      }
+      if (frame.file == NULL || frame.line < 0) {
+        frame.file = NULL;
+        frame.line = -1;
+      }
+    }
+    else if (ci->mid == 0) {
+      continue;
+    }
+    if (count == n && found != NULL) *found = frame;
+    count++;
+  }
+  return count;
+}
+
+/* "Class#method", "Module.method", "block in ...", "(top)" */
+static void
+debug_frame_label(mrb_state *mrb, const mrb_callinfo *ci, char *buf, size_t size)
+{
+  mrb_bool block = ci->proc != NULL && !MRB_PROC_CFUNC_P(ci->proc) && !MRB_PROC_STRICT_P(ci->proc);
+  mrb_value self;
+  struct RClass *cls;
+  const char *cname;
+  const char *mname;
+  const char *sep = "#";
+  size_t len;
+
+  if (ci->mid == 0) {
+    snprintf(buf, size, "%s", ci == mrb->c->cibase ? "(top)" : "(block)");
+    return;
+  }
+  self = ci->stack[0];
+  if (mrb_type(self) == MRB_TT_CLASS || mrb_type(self) == MRB_TT_MODULE) {
+    cls = mrb_class_ptr(self);
+    sep = ".";
+  }
+  else {
+    cls = mrb_obj_class(mrb, self);
+  }
+  /* the class name first: the name of a short symbol lives in a buffer that is reused */
+  cname = mrb_class_name(mrb, cls);
+  len = (size_t)snprintf(buf, size, "%s%s%s", block ? "block in " : "", cname ? cname : "?", sep);
+  mname = mrb_sym_name(mrb, ci->mid);
+  if (len < size) snprintf(buf + len, size - len, "%s", mname ? mname : "?");
+}
+
+/* appends text to buf as the inside of a double quoted string */
+static size_t
+debug_append_quoted(char *buf, size_t size, size_t len, const char *text)
+{
+  for (; *text != '\0' && len + 3 < size; text++) {
+    if (*text == '"' || *text == '\\') buf[len++] = '\\';
+    buf[len++] = *text;
+  }
+  buf[len] = '\0';
+  return len;
+}
+
+/* ["label","file","line"] of the n-th frame (file and line are empty without source), or NULL.
+   One frame per call: lldb cuts a long string. */
+static const char *
+debug_frame_text(mrb_state *mrb, const mrb_callinfo *top, const char *top_file, int32_t top_line, mrb_int n)
+{
+  static char text[BUF_SIZE * 3];
+  char label[BUF_SIZE];
+  char number[16] = "";
+  debug_frame frame = { NULL, NULL, -1 };
+  size_t len;
+  int ai;
+
+  if (n < 0 || debug_walk_frames(mrb, top, top_file, top_line, n, &frame) <= n) return NULL;
+
+  ai = mrb_gc_arena_save(mrb);
+  debug_frame_label(mrb, frame.ci, label, sizeof(label));
+  mrb_gc_arena_restore(mrb, ai);
+  if (frame.file != NULL) snprintf(number, sizeof(number), "%d", (int)frame.line);
+
+  len = (size_t)snprintf(text, sizeof(text), "[\"");
+  len = debug_append_quoted(text, sizeof(text), len, label);
+  len += (size_t)snprintf(text + len, sizeof(text) - len, "\",\"");
+  len = debug_append_quoted(text, sizeof(text) - 32, len, frame.file != NULL ? frame.file : "");
+  snprintf(text + len, sizeof(text) - len, "\",\"%s\"]", number);
+  return text;
+}
+
+/* for the debugger, while it is stopped at a Ruby line */
+MRB_DEBUG_USED static mrb_int
+mrb_debug_get_frame_count(struct mrb_state *mrb) {
+  return debug_walk_frames(mrb, mrb->c->ci, filename, line, -1, NULL);
+}
+
+MRB_DEBUG_USED static const char *
+mrb_debug_get_frame(struct mrb_state *mrb, mrb_int n) {
+  const char *text = debug_frame_text(mrb, mrb->c->ci, filename, line, n);
+  return text != NULL ? text : "[]";
+}
+
+/* the same from Ruby: the frames of the code that calls them */
+static mrb_value
+mrb_debug_frame_count_m(mrb_state *mrb, mrb_value self)
+{
+  return mrb_fixnum_value(debug_walk_frames(mrb, mrb->c->ci - 1, NULL, -1, -1, NULL));
+}
+
+static mrb_value
+mrb_debug_frame_m(mrb_state *mrb, mrb_value self)
+{
+  mrb_int n;
+  const char *text;
+
+  mrb_get_args(mrb, "i", &n);
+  text = debug_frame_text(mrb, mrb->c->ci - 1, NULL, -1, n);
+  return text != NULL ? mrb_str_new_cstr(mrb, text) : mrb_nil_value();
+}
+
 static const char *
 mrb_debug_get_variables_all(struct mrb_state *mrb, iv_tbl *t) {
   mrb_value vars;
@@ -843,6 +995,8 @@ void mrb_mruby_debug_gem_init(mrb_state *mrb)
   mrb_define_class_method(mrb, debug, "instance_variable", mrb_debug_get_instance_variable_m, MRB_ARGS_REQ(1));
   mrb_define_class_method(mrb, debug, "arm_cfunc_step", mrb_debug_arm_cfunc_step_m, MRB_ARGS_NONE());
   mrb_define_class_method(mrb, debug, "cfunc_target", mrb_debug_cfunc_target_m, MRB_ARGS_NONE());
+  mrb_define_class_method(mrb, debug, "frame_count", mrb_debug_frame_count_m, MRB_ARGS_NONE());
+  mrb_define_class_method(mrb, debug, "frame", mrb_debug_frame_m, MRB_ARGS_REQ(1));
 
 }
 

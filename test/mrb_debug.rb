@@ -268,3 +268,57 @@ assert('Debug.cfunc_target uses self for __send__ without receiver') do
   DbgSelfSend.new('abc').go_splat
   assert_equal 'String#length', Debug.cfunc_target[0]
 end
+
+##
+## Debug.frame_count / Debug.frame: the call stack of the Ruby code. A frame is
+## '["label","file","line"]'.
+##
+
+# a while loop: calls from a block would add the frames of the block and of the iterator
+def dbg_frames
+  n = Debug.frame_count
+  frames = []
+  i = 0
+  while i < n
+    frames.push Debug.frame(i)
+    i += 1
+  end
+  frames
+end
+
+def dbg_frames_outer
+  r = dbg_frames
+  r
+end
+
+class DbgFrames
+  def self.on_class
+    r = dbg_frames
+    r
+  end
+
+  def in_block
+    r = nil
+    [1].each { r = dbg_frames }
+    r
+  end
+end
+
+assert('Debug.frame gives the frames from the innermost one outward') do
+  frames = dbg_frames_outer
+  assert_true frames[0].include?('"Object#dbg_frames"')
+  assert_true frames[1].include?('"Object#dbg_frames_outer"')
+end
+
+assert('Debug.frame names a class method and a block') do
+  assert_true DbgFrames.on_class[1].include?('"DbgFrames.on_class"')
+
+  frames = DbgFrames.new.in_block
+  assert_true frames[1].include?('block in ')
+  assert_true frames.any? { |frame| frame.include?('"DbgFrames#in_block"') }
+end
+
+assert('Debug.frame is nil outside of the stack') do
+  assert_nil Debug.frame(-1)
+  assert_nil Debug.frame(1000)
+end

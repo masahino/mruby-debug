@@ -18,6 +18,7 @@
 #include "mruby/opcode.h"
 #include "mruby/proc.h"
 #include "mruby/string.h"
+#include "mruby/variable.h"
 #include "mruby/debug.h"
 #include "mrb_debug.h"
 
@@ -878,11 +879,22 @@ obj_iv_p(mrb_value obj)
   }
 }
 
+/*
+ * Instance variables are read through the public API: since mruby 4.0 an object may keep them in
+ * an object shape (MRB_FL_OBJ_SHAPED), and then obj->iv does not point to an iv_tbl.
+ */
+static int
+debug_iv_name_i(mrb_state *mrb, mrb_sym sym, mrb_value val, void *p)
+{
+  mrb_ary_push(mrb, *(mrb_value *)p, mrb_sym_str(mrb, sym));
+  return 0;
+}
+
 static const char *
 mrb_debug_get_instance_variables(struct mrb_state* mrb) {
   mrb_value self_obj;
+  mrb_value vars;
   const char *vars_cstr;
-  iv_tbl *t;
 
   if (mrb == NULL) {
     return "[]";
@@ -892,9 +904,10 @@ mrb_debug_get_instance_variables(struct mrb_state* mrb) {
   if (!obj_iv_p(self_obj)) {
     return "[]";
   }
-  t = mrb_obj_ptr(self_obj)->iv;
   mrb->code_fetch_hook = NULL;
-  vars_cstr = mrb_debug_get_variables(mrb, t);
+  vars = mrb_ary_new(mrb);
+  mrb_iv_foreach(mrb, self_obj, debug_iv_name_i, &vars);
+  vars_cstr = mrb_str_to_cstr(mrb, mrb_funcall(mrb, vars, "inspect", 0));
 
   mrb->code_fetch_hook = mrb_debug_code_fetch;
   return vars_cstr;
@@ -903,8 +916,10 @@ mrb_debug_get_instance_variables(struct mrb_state* mrb) {
 static const char *
 mrb_debug_get_instance_variable(struct mrb_state* mrb, const char *symname) {
   mrb_value self_obj;
+  mrb_value var;
+  mrb_value val;
+  mrb_sym sym;
   const char *vars_cstr;
-  iv_tbl *t;
 
   if (mrb == NULL) {
     return "{}";
@@ -914,9 +929,21 @@ mrb_debug_get_instance_variable(struct mrb_state* mrb, const char *symname) {
   if (!obj_iv_p(self_obj)) {
     return "{}";
   }
-  t = mrb_obj_ptr(self_obj)->iv;
   mrb->code_fetch_hook = NULL;
-  vars_cstr = mrb_debug_get_variable(mrb, t, symname);
+  var = mrb_hash_new(mrb);
+  sym = mrb_intern_cstr(mrb, symname);
+  if (mrb_iv_defined(mrb, self_obj, sym)) {
+    val = mrb_iv_get(mrb, self_obj, sym);
+    mrb_hash_set(mrb, var, mrb_str_new_cstr(mrb, "name"), mrb_sym_str(mrb, sym));
+    if (mrb_nil_p(val) || mrb_true_p(val) || mrb_false_p(val) || mrb_string_p(val) || mrb_fixnum_p(val)) {
+      mrb_hash_set(mrb, var, mrb_str_new_cstr(mrb, "value"), mrb_funcall(mrb, val, "inspect", 0));
+    } else {
+      mrb_hash_set(mrb, var, mrb_str_new_cstr(mrb, "value"), mrb_any_to_s(mrb, val));
+    }
+    mrb_hash_set(mrb, var, mrb_str_new_cstr(mrb, "type"),
+                 mrb_str_new_cstr(mrb, mrb_obj_classname(mrb, val)));
+  }
+  vars_cstr = mrb_str_to_cstr(mrb, mrb_funcall(mrb, var, "inspect", 0));
 
   mrb->code_fetch_hook = mrb_debug_code_fetch;
   return vars_cstr;

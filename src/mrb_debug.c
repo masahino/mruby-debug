@@ -30,6 +30,8 @@ int32_t bp_ciidx = 999;
 int32_t line = -1;
 int32_t bp_line = -1;
 mrb_callinfo *bp_ci = NULL;
+static ptrdiff_t prev_depth = 0;      /* call depth at the previous instruction */
+static mrb_bool line_resumed = FALSE; /* back in the middle of a line after a call */
 
 /* Instance variable table structure */
 typedef struct iv_tbl {
@@ -266,10 +268,13 @@ mrb_check_stepout(mrb_state *mrb)
 
 #define MRB_DEBUG_NOP do {} while (0)
 /* dummy function for fnuctionBreakpoint */
+/* The DAP proxy sets its breakpoints by the line offset in this function: keep the lines as they
+   are. A resumed line returns before "1", where the Ruby breakpoints are, so that a line which
+   calls a Ruby method stops only once. */
 void mrb_debug_breakpoint_function(struct mrb_state *mrb) {
   MRB_DEBUG_NOP;
   MRB_DEBUG_NOP; // n
-  MRB_DEBUG_NOP; // s
+  MRB_DEBUG_NOP; if (line_resumed) return; // s
   MRB_DEBUG_NOP; // 1
   MRB_DEBUG_NOP; // 2
   MRB_DEBUG_NOP; // 3
@@ -471,6 +476,10 @@ debug_check_cfunc_step(mrb_state *mrb, const mrb_irep *irep, const mrb_code *pc,
 
 static void mrb_debug_code_fetch(mrb_state *mrb, const mrb_irep *irep,
                                  const mrb_code *pc, mrb_value *regs) {
+  ptrdiff_t depth = mrb->c->ci - mrb->c->cibase;
+  mrb_bool returned = depth < prev_depth;
+
+  prev_depth = depth;
   filename = mrb_debug_get_filename(mrb, irep, pc - irep->iseq);
   if (filename == NULL) {
     if (cfunc_step_armed) debug_check_cfunc_step(mrb, irep, pc, regs);
@@ -487,6 +496,9 @@ static void mrb_debug_code_fetch(mrb_state *mrb, const mrb_irep *irep,
     return;
   }
   cfunc_step_armed = FALSE; /* a new line: the proxy stops here, not in a C function */
+  /* After a return, the line goes on if the instruction before this one belongs to it too. */
+  line_resumed = returned && pc > irep->iseq &&
+                 mrb_debug_get_line(mrb, irep, pc - irep->iseq - 1) == line;
   mrb_debug_breakpoint_function(mrb);
   prev_filename = filename;
   prev_line = line;
